@@ -14,13 +14,31 @@ from html import unescape
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from shutil import get_terminal_size
+from textwrap import wrap
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zlib import crc32
 
 
 API_BASE = "https://projekte.kvv-efa.de/oeffi/"
 KVV_TIME_ZONE = "Europe/Berlin"
+
+# KVV line colors from Public Transport Enabler's KvvProvider.
+# https://gitlab.com/oeffi/public-transport-enabler/-/blob/master/src/de/schildbach/pte/KvvProvider.java
+STADTBAHN_COLORS = {
+    "S1": "00a76c", "S11": "00a76c", "S12": "00a76c", "S2": "b286bc",
+    "S31": "00a99d", "S32": "00a99d", "S4": "9f184c", "S41": "bed730",
+    "S42": "0097bb", "S5": "f69795", "S51": "f69795", "S52": "f69795",
+    "S6": "282268", "S7": "fff200", "S71": "fff200", "S8": "6e692a",
+    "S81": "6e692a",
+}
+TRAM_COLORS = {
+    "1": "ed1c24", "2": "0071bc", "3": "947139", "4": "ffcb04",
+    "5": "00c0f3", "6": "80c342", "7": "58595b", "8": "f7931d",
+    "10": "a4d7bb",
+}
+OTHER_LINE_COLORS = ("267d86", "915a9d", "b96d38", "526bb2", "ccaf5d", "4d7d4a", "964d65")
 
 
 def request(endpoint, **params):
@@ -115,6 +133,11 @@ def summarize_leg(leg, zone):
     }
 
 
+def system_errors(result):
+    return [message["text"] for message in result.get("systemMessages") or []
+            if message.get("type") == "error" and message.get("text")]
+
+
 def summarize_response(command, result):
     if command == "search":
         summary = {"stops": [
@@ -136,11 +159,158 @@ def summarize_response(command, result):
                  "legs": [summarize_leg(leg, zone) for leg in trip.get("legs") or []]}
                 for trip in result.get("journeys") or []
             ]}
-    errors = [message["text"] for message in result.get("systemMessages") or []
-              if message.get("type") == "error" and message.get("text")]
+    errors = system_errors(result)
     if errors:
         summary["errors"] = errors
     return summary
+
+
+def terminal_text(value):
+    return " ".join("".join(char if char.isprintable() else " " for char in value).split())
+
+
+def route_style(transport, service):
+    if service == "Walk":
+        return "Walk", "73777e"
+    number = terminal_text(str(transport.get("number") or service))
+    operator = (transport.get("operator") or {}).get("code")
+    product = (transport.get("product") or {}).get("name")
+    color = None
+    if operator in ("AVG", "VBK"):
+        if product == "Straßenbahn":
+            color = TRAM_COLORS.get(number.upper().removesuffix("E"))
+        else:
+            color = STADTBAHN_COLORS.get(number.upper())
+    if color is None:
+        key = f"{operator}:{product}:{number}".encode("utf-8")
+        color = OTHER_LINE_COLORS[crc32(key) % len(OTHER_LINE_COLORS)]
+    return number.encode("ascii", errors="replace").decode("ascii") or "Ride", color
+
+
+def relative_luminance(rgb):
+    channels = [component / 255 for component in rgb]
+    linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+              for value in channels]
+    return sum(value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+
+def timeline_bar(label, color, width, colored):
+    fill = " " if colored else "="
+    inner = width - 2
+    if inner >= len(label):
+        if inner >= len(label) + 2:
+            label = f" {label} "
+        bar = "[" + label.center(inner, fill) + "]"
+    elif width >= len(label):
+        bar = label.center(width, fill)
+    else:
+        bar = "|" * width
+    if not colored:
+        return bar
+    red, green, blue = rgb = bytes.fromhex(color)
+    luminance = relative_luminance(rgb)
+    foreground = 255 if 1.05 / (luminance + 0.05) > (luminance + 0.05) / 0.05 else 0
+    return f"\x1b[38;2;{foreground};{foreground};{foreground};48;2;{red};{green};{blue}m{bar}\x1b[0m"
+
+
+def draw_timeline(segments, start, end, width, colored):
+    output = []
+    cursor = 0
+    for departure, arrival, label, color in segments:
+        left = max(cursor, round((departure - start) * width / (end - start)))
+        right = round((arrival - start) * width / (end - start))
+        if right > left:
+            output.append(("." if output else " ") * (left - cursor))
+            output.append(timeline_bar(label, color, right - left, colored))
+            cursor = right
+    return "".join(output)
+
+
+def timeline_stop(stop, field):
+    when = stop.get(field, "")[11:16] or "--:--"
+    scheduled = stop.get(f"scheduled_{field}")
+    if scheduled:
+        when += f" (sched. {scheduled[11:16]})"
+    name = terminal_text(stop.get("stop") or "?")
+    if stop.get("platform"):
+        name += f" [{terminal_text(str(stop['platform']))}]"
+    return f"{when} {name}"
+
+
+def format_timeline(result, columns, colored):
+    zone = ZoneInfo(KVV_TIME_ZONE)
+    rows = []
+    for trip in result.get("journeys") or []:
+        details = []
+        segments = []
+        for raw_leg in trip.get("legs") or []:
+            leg = summarize_leg(raw_leg, zone)
+            origin, destination = leg["from"], leg["to"]
+            service = terminal_text(leg.get("service") or "Ride")
+            label, color = route_style(raw_leg.get("transportation") or {}, service)
+            if origin.get("departure") and destination.get("arrival"):
+                departure = datetime.fromisoformat(origin["departure"]).timestamp()
+                arrival = datetime.fromisoformat(destination["arrival"]).timestamp()
+                if arrival >= departure:
+                    segments.append((departure, arrival, label, color))
+            if leg.get("cancelled"):
+                service += " (CANCELLED)"
+            if leg.get("towards"):
+                service += f" towards {terminal_text(leg['towards'])}"
+            detail = f"{timeline_stop(origin, 'departure')}  -- {service} -->  {timeline_stop(destination, 'arrival')}"
+            if leg.get("notices"):
+                detail += "  ! " + " / ".join(terminal_text(notice) for notice in leg["notices"])
+            details.append(detail)
+        if details:
+            rows.append((segments, details, trip.get("interchanges")))
+
+    errors = [terminal_text(error) for error in system_errors(result)]
+    if not rows:
+        return "\n".join(["No connections found.", *errors])
+
+    points = [stamp for segments, _, _ in rows for segment in segments for stamp in segment[:2]]
+    start, end = (min(points), max(points)) if points else (0, 0)
+    first, last = (datetime.fromtimestamp(stamp, zone) for stamp in (start, end))
+    clock = "%d.%m. %H:%M" if first.date() != last.date() else "%H:%M"
+    captions = []
+    for segments, _, transfers in rows:
+        if segments:
+            dep = datetime.fromtimestamp(segments[0][0], zone)
+            arr = datetime.fromtimestamp(segments[-1][1], zone)
+            minutes = round((segments[-1][1] - segments[0][0]) / 60)
+            caption = f"{dep:{clock}} -> {arr:{clock}}  {minutes}m"
+        else:
+            caption = "Times unavailable"
+        if transfers is not None:
+            caption += f"  {transfers}x"
+        captions.append(caption)
+
+    margin = max(map(len, captions)) + 2
+    width = columns - margin
+    output = []
+    show_chart = width >= max(18, 2 * len(first.strftime(clock)) + 3) and end > start
+    if show_chart:
+        left, right = first.strftime(clock), last.strftime(clock)
+        ruler = left + " " * (width - len(left) - len(right)) + right
+        ticks = "|" + "-" * (width - 2) + "|"
+        if width >= 3 * len(left) + 6:
+            middle = datetime.fromtimestamp((start + end) / 2, zone).strftime(clock)
+            center = width // 2
+            offset = center - len(middle) // 2
+            ruler = ruler[:offset] + middle + ruler[offset + len(middle):]
+            ticks = ticks[:center] + "+" + ticks[center + 1:]
+        output.extend((" " * margin + ruler, " " * margin + ticks))
+
+    for caption, (segments, details, _) in zip(captions, rows):
+        chart = draw_timeline(segments, start, end, width, colored) if show_chart else ""
+        if chart:
+            output.append(caption.ljust(margin) + chart)
+        else:
+            output.extend(wrap(caption, width=max(4, columns)))
+        for detail in details:
+            output.extend(wrap(detail, width=max(4, columns), initial_indent="  ", subsequent_indent="    "))
+        output.append("")
+    return "\n".join([*output, *errors]).rstrip()
 
 
 def format_summary(result):
@@ -230,9 +400,9 @@ def add_time_options(parser):
 
 def add_output_options(parser):
     output = parser.add_mutually_exclusive_group()
-    output.add_argument("--summary", action="store_true", default=argparse.SUPPRESS,
-                        help="print a compact JSON summary (default)")
-    output.add_argument("--raw", "--no-summary", dest="summary", action="store_false",
+    output.add_argument("--json", "--summary", dest="output", action="store_const", const="json",
+                        default=argparse.SUPPRESS, help="print a compact JSON summary")
+    output.add_argument("--raw", "--no-summary", dest="output", action="store_const", const="raw",
                         default=argparse.SUPPRESS, help="print the full KVV JSON response")
 
 
@@ -254,7 +424,8 @@ def build_parser():
                             help="number of departures to request (default: 5)")
     add_time_options(departures)
 
-    connections = commands.add_parser("connections", help="plan a trip between two stops")
+    connections = commands.add_parser("connections", help="show a horizontal trip timetable",
+                                      description="Plan a trip and compare connections on a shared timeline.")
     origin = connections.add_mutually_exclusive_group(required=True)
     origin.add_argument("--from-code", help="origin stop code")
     origin.add_argument("--from-search", help="search for the origin by name")
@@ -264,6 +435,8 @@ def build_parser():
     add_time_options(connections)
     connections.add_argument("--arrive-by", action="store_true",
                              help="use the specified time as the arrival time")
+    connections.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                             help="timetable color (default: auto in a terminal)")
     for command in (parser, search, departures, connections):
         add_output_options(command)
     return parser
@@ -272,7 +445,7 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    summary = getattr(args, "summary", True)
+    mode = getattr(args, "output", "timeline" if args.command == "connections" else "json")
     try:
         if args.command == "search":
             result = search_stops(args.term)
@@ -294,14 +467,22 @@ def main():
                 itdTripDateTimeDepArr="arr" if args.arrive_by else "dep",
                 **when,
             )
-        if summary:
-            result = summarize_response(args.command, result)
+        if mode == "timeline":
+            colored = args.color == "always" or (
+                args.color == "auto" and sys.stdout.isatty()
+                and os.environ.get("TERM") != "dumb" and not os.environ.get("NO_COLOR")
+            )
+            output = format_timeline(result, get_terminal_size().columns, colored)
+        elif mode == "json":
+            output = format_summary(summarize_response(args.command, result))
+        else:
+            output = json.dumps(result, indent=2, ensure_ascii=False)
     except ZoneInfoNotFoundError:
         parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Install system time-zone data.\n")
     except (OSError, OverflowError, ValueError) as error:
         parser.exit(1, f"kvv: {error}\n")
 
-    print(format_summary(result) if summary else json.dumps(result, indent=2, ensure_ascii=False))
+    print(output)
 
 
 if __name__ == "__main__":
