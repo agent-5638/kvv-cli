@@ -110,8 +110,8 @@ def summarize_leg(leg, zone):
     destination = leg["destination"]
     return {
         **service_details(leg),
-        "from": {**stop_details(origin), **time_details(origin, "departure", zone)},
-        "to": {**stop_details(destination), **time_details(destination, "arrival", zone)},
+        "from": {**time_details(origin, "departure", zone), **stop_details(origin)},
+        "to": {**time_details(destination, "arrival", zone), **stop_details(destination)},
     }
 
 
