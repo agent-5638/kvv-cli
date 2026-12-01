@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# License text: https://www.gnu.org/licenses/gpl-3.0.html
+
+"""Look up KVV stops, departures, and connections through its EFA API."""
+
+import argparse
+import json
+import sys
+from datetime import date, datetime, time
+from urllib.parse import urlencode
+from urllib.request import urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+API_BASE = "https://projekte.kvv-efa.de/oeffi/"
+
+
+def request(endpoint, **params):
+    query = urlencode({"outputFormat": "RapidJSON", "locationServerActive": "1",
+                       "stateless": "1", **params})
+    with urlopen(f"{API_BASE}{endpoint}?{query}", timeout=15) as response:
+        return json.load(response)
+
+
+def search_stops(term):
+    return request("XML_STOPFINDER_REQUEST", type_sf="stop", name_sf=term)
+
+
+def resolve_stop(code, search, label):
+    term = code if code is not None else search
+    matches = []
+    for location in search_stops(term).get("locations", []):
+        local_code = location.get("properties", {}).get("stopId")
+        if not local_code:
+            continue
+        if code is None or code in (local_code, location.get("id")):
+            matches.append((local_code, location["name"]))
+
+    if not matches:
+        raise ValueError(f"No KVV stop found for {term!r}")
+    if code is None and len(matches) > 1:
+        print(f"{len(matches)} stops matched {term!r}. Using the first. "
+              "Use the search command to list all matches.", file=sys.stderr)
+
+    local_code, name = matches[0]
+    print(f"{label}: {name} ({local_code})", file=sys.stderr)
+    return local_code
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    search = commands.add_parser("search", help="list stops matching a name")
+    search.add_argument("term", help="stop name or part of it")
+
+    departures = commands.add_parser("departures", help="show upcoming departures")
+    stop = departures.add_mutually_exclusive_group(required=True)
+    stop.add_argument("--stop-code", "--code", help="local KVV code or global stop ID")
+    stop.add_argument("--search", help="search for the stop by name")
+    departures.add_argument("--limit", type=positive_int, default=5,
+                            help="number of departures to request (default: 5)")
+
+    connections = commands.add_parser("connections", help="plan a trip between two stops")
+    origin = connections.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--from-code", help="origin stop code")
+    origin.add_argument("--from-search", help="search for the origin by name")
+    destination = connections.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--to-code", help="destination stop code")
+    destination.add_argument("--to-search", help="search for the destination by name")
+    connections.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                             help="trip date (default: today in Karlsruhe)")
+    connections.add_argument("--time", type=time.fromisoformat, metavar="HH:MM",
+                             help="trip time (default: current time in Karlsruhe)")
+    connections.add_argument("--arrive-by", action="store_true",
+                             help="use the specified time as the arrival time")
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        if args.command == "search":
+            result = search_stops(args.term)
+        elif args.command == "departures":
+            stop_code = resolve_stop(args.stop_code, args.search, "Stop")
+            result = request("XSLT_DM_REQUEST", type_dm="stop", name_dm=stop_code,
+                             mode="direct", useRealtime="1", limit=args.limit)
+        else:
+            origin = resolve_stop(args.from_code, args.from_search, "From")
+            destination = resolve_stop(args.to_code, args.to_search, "To")
+            trip_date, trip_time = args.date, args.time
+            if trip_date is None or trip_time is None:
+                now = datetime.now(ZoneInfo("Europe/Berlin"))
+                trip_date = trip_date or now.date()
+                trip_time = trip_time or now.time()
+            result = request(
+                "XSLT_TRIP_REQUEST2", sessionID="0", requestID="0", useRealtime="1",
+                type_origin="stop", name_origin=origin,
+                type_destination="stop", name_destination=destination,
+                itdDate=trip_date.strftime("%Y%m%d"), itdTime=trip_time.strftime("%H%M"),
+                itdTripDateTimeDepArr="arr" if args.arrive_by else "dep",
+            )
+    except ZoneInfoNotFoundError:
+        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Set --date and --time.\n")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"kvv: {error}\n")
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
