@@ -10,10 +10,13 @@ import os
 import subprocess
 import sys
 from datetime import date, datetime, time
+from functools import cache
 from html import unescape
 from importlib.util import module_from_spec, spec_from_file_location
+from io import BytesIO
 from pathlib import Path
 from shutil import get_terminal_size
+from struct import Struct, error as StructError
 from textwrap import wrap
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -23,6 +26,11 @@ from zlib import crc32
 
 API_BASE = "https://projekte.kvv-efa.de/oeffi/"
 KVV_TIME_ZONE = "Europe/Berlin"
+ANDROID_TZDATA_PATHS = (
+    Path("/data/misc/zoneinfo/current/tzdata"),
+    Path("/apex/com.android.tzdata/etc/tz/tzdata"),
+    Path("/system/usr/share/zoneinfo/tzdata"),
+)
 
 # KVV line colors from Public Transport Enabler's KvvProvider.
 # https://gitlab.com/oeffi/public-transport-enabler/-/blob/master/src/de/schildbach/pte/KvvProvider.java
@@ -39,6 +47,38 @@ TRAM_COLORS = {
     "10": "a4d7bb",
 }
 OTHER_LINE_COLORS = ("267d86", "915a9d", "b96d38", "526bb2", "ccaf5d", "4d7d4a", "964d65")
+
+
+def android_zone(data, name):
+    # Android's bionic tzdata packs individual TZif files behind a big-endian index.
+    header = Struct(">12sIII")
+    entry = Struct(">40sIII")
+    version, index_start, data_start, data_end = header.unpack_from(data)
+    if not version.startswith(b"tzdata") or not header.size <= index_start <= data_start <= data_end <= len(data):
+        raise ValueError("Invalid Android tzdata header")
+
+    key = name.encode("ascii")
+    for zone, offset, length, _ in entry.iter_unpack(data[index_start:data_start]):
+        if zone.split(b"\0", 1)[0] == key:
+            start = data_start + offset
+            end = start + length
+            if end > data_end:
+                raise ValueError("Invalid Android tzdata entry")
+            return ZoneInfo.from_file(BytesIO(data[start:end]), key=name)
+    raise ValueError(f"No Android tzdata entry for {name}")
+
+
+@cache
+def kvv_zone():
+    try:
+        return ZoneInfo(KVV_TIME_ZONE)
+    except ZoneInfoNotFoundError:
+        for path in ANDROID_TZDATA_PATHS:
+            try:
+                return android_zone(path.read_bytes(), KVV_TIME_ZONE)
+            except (OSError, ValueError, StructError):
+                continue
+        raise
 
 
 def request(endpoint, **params):
@@ -146,7 +186,7 @@ def summarize_response(command, result):
             if (stop.get("properties") or {}).get("stopId")
         ]}
     else:
-        zone = ZoneInfo(KVV_TIME_ZONE)
+        zone = kvv_zone()
         if command == "departures":
             summary = {"departures": [
                 {**time_details(event, "departure", zone), **service_details(event),
@@ -238,7 +278,7 @@ def timeline_stop(stop, field):
 
 
 def format_timeline(result, columns, colored):
-    zone = ZoneInfo(KVV_TIME_ZONE)
+    zone = kvv_zone()
     rows = []
     for trip in result.get("journeys") or []:
         details = []
@@ -370,7 +410,7 @@ def parse_date_expression(expression, zone):
 
 
 def query_time_parameters(day, clock):
-    zone = ZoneInfo(KVV_TIME_ZONE)
+    zone = kvv_zone()
     now = datetime.now(zone)
     if any(value is not None and not value.strip() for value in (day, clock)):
         raise ValueError("Date and time values cannot be empty.")
@@ -478,7 +518,7 @@ def main():
         else:
             output = json.dumps(result, indent=2, ensure_ascii=False)
     except ZoneInfoNotFoundError:
-        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Install system time-zone data.\n")
+        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Run 'python -m pip install tzdata'.\n")
     except (OSError, OverflowError, ValueError) as error:
         parser.exit(1, f"kvv: {error}\n")
 
