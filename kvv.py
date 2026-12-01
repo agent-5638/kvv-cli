@@ -6,6 +6,8 @@
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from datetime import date, datetime, time
 from html import unescape
@@ -145,6 +147,53 @@ def positive_int(value):
     return number
 
 
+def parse_date_expression(expression, zone):
+    # GNU date handles relative dates and its own standard output format.
+    try:
+        parsed = subprocess.run(
+            ["date", f"--date={expression}", "+%s"],
+            env={**os.environ, "TZ": KVV_TIME_ZONE, "LC_ALL": "C"},
+            capture_output=True, text=True, timeout=5,
+        )
+    except FileNotFoundError as error:
+        raise ValueError("GNU date is needed for date expressions. Use an ISO date/time instead.") from error
+    except subprocess.TimeoutExpired as error:
+        raise ValueError("GNU date took too long to parse the date expression.") from error
+    if parsed.returncode:
+        message = parsed.stderr.strip()
+        raise ValueError(f"Invalid date or time {expression!r}: {message}")
+    return datetime.fromtimestamp(int(parsed.stdout), zone)
+
+
+def query_time_parameters(day, clock):
+    zone = ZoneInfo(KVV_TIME_ZONE)
+    now = datetime.now(zone)
+    if any(value is not None and not value.strip() for value in (day, clock)):
+        raise ValueError("Date and time values cannot be empty.")
+    try:
+        moment = datetime.combine(
+            date.fromisoformat(day) if day is not None else now.date(),
+            time.fromisoformat(clock) if clock is not None else now.time(),
+        )
+    except ValueError:
+        expression = " ".join(value.strip() for value in (day, clock) if value is not None)
+        try:
+            moment = datetime.fromisoformat(expression.replace("Z", "+00:00"))
+        except ValueError:
+            moment = parse_date_expression(expression, zone)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=zone)
+    local = moment.astimezone(zone)
+    return {"itdDate": local.strftime("%Y%m%d"), "itdTime": local.strftime("%H%M")}
+
+
+def add_time_options(parser):
+    parser.add_argument("--date", metavar="DATE",
+                        help="ISO date or GNU date expression, such as 'tomorrow'")
+    parser.add_argument("--time", metavar="TIME",
+                        help="HH:MM, ISO timestamp, or GNU date expression, such as 'tomorrow 18:30'")
+
+
 def add_output_options(parser):
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--summary", action="store_true", default=argparse.SUPPRESS,
@@ -166,6 +215,7 @@ def build_parser():
     stop.add_argument("--search", help="search for the stop by name")
     departures.add_argument("--limit", type=positive_int, default=5,
                             help="number of departures to request (default: 5)")
+    add_time_options(departures)
 
     connections = commands.add_parser("connections", help="plan a trip between two stops")
     origin = connections.add_mutually_exclusive_group(required=True)
@@ -174,10 +224,7 @@ def build_parser():
     destination = connections.add_mutually_exclusive_group(required=True)
     destination.add_argument("--to-code", help="destination stop code")
     destination.add_argument("--to-search", help="search for the destination by name")
-    connections.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD",
-                             help="trip date (default: today in Karlsruhe)")
-    connections.add_argument("--time", type=time.fromisoformat, metavar="HH:MM",
-                             help="trip time (default: current time in Karlsruhe)")
+    add_time_options(connections)
     connections.add_argument("--arrive-by", action="store_true",
                              help="use the specified time as the arrival time")
     for command in (parser, search, departures, connections):
@@ -192,30 +239,28 @@ def main():
         if args.command == "search":
             result = search_stops(args.term)
         elif args.command == "departures":
+            when = {}
+            if args.date is not None or args.time is not None:
+                when = query_time_parameters(args.date, args.time)
             stop_code = resolve_stop(args.stop_code, args.search, "Stop")
             result = request("XSLT_DM_REQUEST", type_dm="stop", name_dm=stop_code,
-                             mode="direct", useRealtime="1", limit=args.limit)
+                             mode="direct", useRealtime="1", limit=args.limit, **when)
         else:
+            when = query_time_parameters(args.date, args.time)
             origin = resolve_stop(args.from_code, args.from_search, "From")
             destination = resolve_stop(args.to_code, args.to_search, "To")
-            trip_date, trip_time = args.date, args.time
-            if trip_date is None or trip_time is None:
-                now = datetime.now(ZoneInfo(KVV_TIME_ZONE))
-                trip_date = trip_date or now.date()
-                trip_time = trip_time or now.time()
             result = request(
                 "XSLT_TRIP_REQUEST2", sessionID="0", requestID="0", useRealtime="1",
                 type_origin="stop", name_origin=origin,
                 type_destination="stop", name_destination=destination,
-                itdDate=trip_date.strftime("%Y%m%d"), itdTime=trip_time.strftime("%H%M"),
                 itdTripDateTimeDepArr="arr" if args.arrive_by else "dep",
+                **when,
             )
         if getattr(args, "summary", True):
             result = summarize_response(args.command, result)
     except ZoneInfoNotFoundError:
-        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. "
-                       "Use --raw and supply --date and --time for connections.\n")
-    except (OSError, ValueError) as error:
+        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Install system time-zone data.\n")
+    except (OSError, OverflowError, ValueError) as error:
         parser.exit(1, f"kvv: {error}\n")
 
     print(json.dumps(result, indent=2, ensure_ascii=False))
