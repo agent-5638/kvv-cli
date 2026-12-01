@@ -11,6 +11,9 @@ import subprocess
 import sys
 from datetime import date, datetime, time
 from html import unescape
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from shutil import get_terminal_size
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -140,6 +143,37 @@ def summarize_response(command, result):
     return summary
 
 
+def format_summary(result):
+    vendor = Path(__file__).resolve().parent / "vendor"
+    source = vendor / "compact-json" / "src" / "compact_json" / "formatter.py"
+    wcwidth = vendor / "wcwidth"
+    if not source.is_file() or not (wcwidth / "wcwidth" / "__init__.py").is_file():
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    # Import the module directly because the package initializer expects pip metadata.
+    spec = spec_from_file_location("_kvv_compact_json", source)
+    module = module_from_spec(spec)
+    sys.modules[spec.name] = module
+    sys.path.insert(0, str(wcwidth))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+
+    formatter = module.Formatter(
+        indent_spaces=2,
+        max_inline_length=max(1, get_terminal_size().columns - 12),
+        max_inline_complexity=1,
+        multiline_compact_dict=True,
+        table_dict_minimum_similarity=101,  # Keep the original field order.
+        table_list_minimum_similarity=101,
+        east_asian_string_widths=True,
+        ensure_ascii=False,
+        omit_trailing_whitespace=True,
+    )
+    return formatter.serialize(result)
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
@@ -203,7 +237,10 @@ def add_output_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Run 'git submodule update --init' to enable terminal-width formatting.",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     search = commands.add_parser("search", help="list stops matching a name")
@@ -235,6 +272,7 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    summary = getattr(args, "summary", True)
     try:
         if args.command == "search":
             result = search_stops(args.term)
@@ -256,14 +294,14 @@ def main():
                 itdTripDateTimeDepArr="arr" if args.arrive_by else "dep",
                 **when,
             )
-        if getattr(args, "summary", True):
+        if summary:
             result = summarize_response(args.command, result)
     except ZoneInfoNotFoundError:
         parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Install system time-zone data.\n")
     except (OSError, OverflowError, ValueError) as error:
         parser.exit(1, f"kvv: {error}\n")
 
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print(format_summary(result) if summary else json.dumps(result, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

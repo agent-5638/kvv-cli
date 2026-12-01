@@ -1,0 +1,6 @@
+[submodule "vendor/compact-json"]
+	path = vendor/compact-json
+	url = https://github.com/masaccio/compact-json.git
+[submodule "vendor/wcwidth"]
+	path = vendor/wcwidth
+	url = https://github.com/jquast/wcwidth.git
