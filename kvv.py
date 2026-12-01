@@ -8,12 +8,14 @@ import argparse
 import json
 import sys
 from datetime import date, datetime, time
+from html import unescape
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 API_BASE = "https://projekte.kvv-efa.de/oeffi/"
+KVV_TIME_ZONE = "Europe/Berlin"
 
 
 def request(endpoint, **params):
@@ -48,11 +50,107 @@ def resolve_stop(code, search, label):
     return local_code
 
 
+def time_details(row, field, zone):
+    planned = row.get(f"{field}TimePlanned")
+    estimated = row.get(f"{field}TimeEstimated")
+    details = {}
+    for key, value in ((field, estimated or planned), (f"scheduled_{field}", planned)):
+        if value:
+            instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            details[key] = instant.astimezone(zone).isoformat(sep=" ", timespec="minutes")
+    if details.get(f"scheduled_{field}") == details.get(field):
+        details.pop(f"scheduled_{field}", None)
+    return details
+
+
+def stop_details(location):
+    properties = location.get("properties") or {}
+    platform = properties.get("platformName") or properties.get("platform")
+    scheduled_platform = properties.get("plannedPlatformName") or properties.get("stoppingPointPlanned")
+    details = {"stop": location.get("name")}
+    if platform:
+        details["platform"] = platform
+    if scheduled_platform and scheduled_platform != platform:
+        details["scheduled_platform"] = scheduled_platform
+    return details
+
+
+def service_details(row):
+    transport = row.get("transportation") or {}
+    mode = (transport.get("product") or {}).get("name")
+    service = transport.get("name") or transport.get("number") or mode
+    direction = (transport.get("destination") or {}).get("name")
+    details = {"service": "Walk" if mode == "footpath" else service}
+    if direction:
+        details["towards"] = direction
+    statuses = row.get("realtimeStatus") or []
+    if row.get("isCancelled") or {"CANCELLED", "TRIP_CANCELLED", "STOP_CANCELLED"}.intersection(statuses):
+        details["cancelled"] = True
+
+    notices = []
+    for info in row.get("infos") or []:
+        for link in info.get("infoLinks") or []:
+            title = link.get("subtitle") or link.get("title") or link.get("urlText")
+            if title:
+                notice = unescape(title)
+                if notice not in notices:
+                    notices.append(notice)
+    if notices:
+        details["notices"] = notices
+    return details
+
+
+def summarize_leg(leg, zone):
+    origin = leg["origin"]
+    destination = leg["destination"]
+    return {
+        **service_details(leg),
+        "from": {**stop_details(origin), **time_details(origin, "departure", zone)},
+        "to": {**stop_details(destination), **time_details(destination, "arrival", zone)},
+    }
+
+
+def summarize_response(command, result):
+    if command == "search":
+        summary = {"stops": [
+            {"name": stop["name"], "code": stop["properties"]["stopId"]}
+            for stop in result.get("locations") or []
+            if (stop.get("properties") or {}).get("stopId")
+        ]}
+    else:
+        zone = ZoneInfo(KVV_TIME_ZONE)
+        if command == "departures":
+            summary = {"departures": [
+                {**time_details(event, "departure", zone), **service_details(event),
+                 **stop_details(event.get("location") or {})}
+                for event in result.get("stopEvents") or []
+            ]}
+        else:
+            summary = {"connections": [
+                {"transfers": trip.get("interchanges"),
+                 "legs": [summarize_leg(leg, zone) for leg in trip.get("legs") or []]}
+                for trip in result.get("journeys") or []
+            ]}
+    errors = [message["text"] for message in result.get("systemMessages") or []
+              if message.get("type") == "error" and message.get("text")]
+    if errors:
+        summary["errors"] = errors
+    return summary
+
+
 def positive_int(value):
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return number
+
+
+def add_output_options(parser):
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true", default=argparse.SUPPRESS,
+                        help="print a compact JSON summary (default)")
+    output.add_argument("--raw", "--no-summary", dest="summary", action="store_false",
+                        default=argparse.SUPPRESS, help="print the full KVV JSON response")
 
 
 def build_parser():
@@ -82,6 +180,8 @@ def build_parser():
                              help="trip time (default: current time in Karlsruhe)")
     connections.add_argument("--arrive-by", action="store_true",
                              help="use the specified time as the arrival time")
+    for command in (parser, search, departures, connections):
+        add_output_options(command)
     return parser
 
 
@@ -100,7 +200,7 @@ def main():
             destination = resolve_stop(args.to_code, args.to_search, "To")
             trip_date, trip_time = args.date, args.time
             if trip_date is None or trip_time is None:
-                now = datetime.now(ZoneInfo("Europe/Berlin"))
+                now = datetime.now(ZoneInfo(KVV_TIME_ZONE))
                 trip_date = trip_date or now.date()
                 trip_time = trip_time or now.time()
             result = request(
@@ -110,8 +210,11 @@ def main():
                 itdDate=trip_date.strftime("%Y%m%d"), itdTime=trip_time.strftime("%H%M"),
                 itdTripDateTimeDepArr="arr" if args.arrive_by else "dep",
             )
+        if getattr(args, "summary", True):
+            result = summarize_response(args.command, result)
     except ZoneInfoNotFoundError:
-        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. Set --date and --time.\n")
+        parser.exit(1, "kvv: Europe/Berlin time zone unavailable. "
+                       "Use --raw and supply --date and --time for connections.\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"kvv: {error}\n")
 
