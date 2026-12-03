@@ -178,6 +178,11 @@ def system_errors(result):
             if message.get("type") == "error" and message.get("text")]
 
 
+def summarize_departure(event, zone):
+    return {**time_details(event, "departure", zone), **service_details(event),
+            **stop_details(event.get("location") or {})}
+
+
 def summarize_response(command, result):
     if command == "search":
         summary = {"stops": [
@@ -188,11 +193,8 @@ def summarize_response(command, result):
     else:
         zone = kvv_zone()
         if command == "departures":
-            summary = {"departures": [
-                {**time_details(event, "departure", zone), **service_details(event),
-                 **stop_details(event.get("location") or {})}
-                for event in result.get("stopEvents") or []
-            ]}
+            summary = {"departures": [summarize_departure(event, zone)
+                                      for event in result.get("stopEvents") or []]}
         else:
             summary = {"connections": [
                 {"transfers": trip.get("interchanges"),
@@ -234,6 +236,75 @@ def relative_luminance(rgb):
     return sum(value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
 
 
+def line_colors(text, color, colored):
+    if not colored:
+        return text
+    red, green, blue = rgb = bytes.fromhex(color)
+    luminance = relative_luminance(rgb)
+    foreground = 255 if 1.05 / (luminance + 0.05) > (luminance + 0.05) / 0.05 else 0
+    return f"\x1b[38;2;{foreground};{foreground};{foreground};48;2;{red};{green};{blue}m{text}\x1b[0m"
+
+
+def format_departure_board(result, stop_code, columns, colored):
+    errors = [terminal_text(error) for error in system_errors(result)]
+    events = result.get("stopEvents") or []
+    if not events:
+        return "\n".join(["No departures found.", *errors])
+
+    zone = kvv_zone()
+    rows = []
+    for event in events:
+        row = summarize_departure(event, zone)
+        timestamp = row.get("departure", "")
+        clock = timestamp[11:16] or "--:--"
+        scheduled = row.get("scheduled_departure")
+        if scheduled:
+            delay = datetime.fromisoformat(timestamp) - datetime.fromisoformat(scheduled)
+            clock += f" {round(delay.total_seconds() / 60):+d}m"
+
+        label, color = route_style(event.get("transportation") or {}, row.get("service") or "Ride")
+        destination = terminal_text(row.get("towards") or "") or "Unknown destination"
+        if row.get("cancelled"):
+            destination = f"CANCELLED  {destination}"
+        if row.get("platform"):
+            platform = terminal_text(str(row["platform"]))
+            destination += f"  [{platform}]"
+            if row.get("scheduled_platform"):
+                original_platform = terminal_text(str(row["scheduled_platform"]))
+                destination += f" (was {original_platform})"
+        location = (event.get("location") or {}).get("properties") or {}
+        actual_code = str(location.get("stopId") or "")
+        if actual_code and actual_code != stop_code and row.get("stop"):
+            destination += f"  from {terminal_text(row['stop'])}"
+        rows.append((timestamp[:10], clock, label, color, destination, row.get("notices", [])))
+
+    time_width = max(len(row[1]) for row in rows)
+    label_width = max(len(row[2]) for row in rows)
+    indent = " " * (time_width + label_width + 7)
+    stacked = columns - len(indent) < 16
+    output = []
+    last_day = None
+    for day, clock, label, color, destination, notices in rows:
+        if day and day != last_day:
+            if output:
+                output.append("")
+            output.append(day)
+            last_day = day
+        badge = line_colors(f"[ {label.center(label_width)} ]", color, colored)
+        prefix = f"{clock.ljust(time_width)} {badge}  "
+        if stacked:
+            output.append(prefix.rstrip())
+            output.extend(wrap(destination, width=max(4, columns), initial_indent="  ", subsequent_indent="  "))
+        else:
+            first, *rest = wrap(destination, width=columns - len(indent))
+            output.append(prefix + first)
+            output.extend(indent + line for line in rest)
+        for notice in notices:
+            output.extend(wrap(terminal_text(notice), width=max(4, columns),
+                               initial_indent="  ! ", subsequent_indent="    "))
+    return "\n".join([*output, *errors])
+
+
 def timeline_bar(label, color, width, colored):
     fill = " " if colored else "="
     inner = width - 2
@@ -245,12 +316,7 @@ def timeline_bar(label, color, width, colored):
         bar = label.center(width, fill)
     else:
         bar = "|" * width
-    if not colored:
-        return bar
-    red, green, blue = rgb = bytes.fromhex(color)
-    luminance = relative_luminance(rgb)
-    foreground = 255 if 1.05 / (luminance + 0.05) > (luminance + 0.05) / 0.05 else 0
-    return f"\x1b[38;2;{foreground};{foreground};{foreground};48;2;{red};{green};{blue}m{bar}\x1b[0m"
+    return line_colors(bar, color, colored)
 
 
 def draw_timeline(segments, start, end, width, colored):
@@ -456,7 +522,7 @@ def build_parser():
     search = commands.add_parser("search", help="list stops matching a name")
     search.add_argument("term", help="stop name or part of it")
 
-    departures = commands.add_parser("departures", help="show upcoming departures")
+    departures = commands.add_parser("departures", help="show a departure board for a stop")
     stop = departures.add_mutually_exclusive_group(required=True)
     stop.add_argument("--stop-code", "--code", help="local KVV code or global stop ID")
     stop.add_argument("--search", help="search for the stop by name")
@@ -475,7 +541,8 @@ def build_parser():
     add_time_options(connections)
     connections.add_argument("--arrive-by", action="store_true",
                              help="use the specified time as the arrival time")
-    connections.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+    for command in (departures, connections):
+        command.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                              help="timetable color (default: auto in a terminal)")
     for command in (parser, search, departures, connections):
         add_output_options(command)
@@ -485,7 +552,7 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    mode = getattr(args, "output", "timeline" if args.command == "connections" else "json")
+    mode = getattr(args, "output", "json" if args.command == "search" else "timetable")
     try:
         if args.command == "search":
             result = search_stops(args.term)
@@ -507,12 +574,16 @@ def main():
                 itdTripDateTimeDepArr="arr" if args.arrive_by else "dep",
                 **when,
             )
-        if mode == "timeline":
+        if mode == "timetable":
             colored = args.color == "always" or (
                 args.color == "auto" and sys.stdout.isatty()
                 and os.environ.get("TERM") != "dumb" and not os.environ.get("NO_COLOR")
             )
-            output = format_timeline(result, get_terminal_size().columns, colored)
+            columns = get_terminal_size().columns
+            if args.command == "departures":
+                output = format_departure_board(result, stop_code, columns, colored)
+            else:
+                output = format_timeline(result, columns, colored)
         elif mode == "json":
             output = format_summary(summarize_response(args.command, result))
         else:
