@@ -7,6 +7,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import date, datetime, time
@@ -18,6 +19,7 @@ from pathlib import Path
 from shutil import get_terminal_size
 from struct import Struct, error as StructError
 from textwrap import wrap
+from unicodedata import combining, normalize
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -89,27 +91,98 @@ def request(endpoint, **params):
 
 
 def search_stops(term):
-    return request("XML_STOPFINDER_REQUEST", type_sf="stop", name_sf=term)
+    term = " ".join(term.split())
+    if not term:
+        raise ValueError("Enter a stop name or code")
+    endpoint = "XML_STOPFINDER_REQUEST"
+    if term.isdecimal() or re.fullmatch(r"[a-z]{2}:[\w:-]+", term, re.IGNORECASE):
+        return request(endpoint, type_sf="stop", name_sf=term)
+
+    queries = [term]
+    town, _, stop = term.partition(" ")
+    if stop and "," not in term:
+        queries.append(f"{town}, {stop.lstrip()}")
+    elif term.casefold() == "hauptbahnhof":
+        queries.append("Hbf")
+    for query in queries:
+        result = request(endpoint, type_sf="any", name_sf=query, anyObjFilter_sf=2,
+                         anyMaxSizeHitList=30)
+        if any(stop_identifier(location) for location in result.get("locations") or []):
+            return result
+    return request(endpoint, type_sf="stop", name_sf=term)
+
+
+def stop_identifier(location):
+    if location.get("type") != "stop" or not location.get("name"):
+        return None
+    properties = location.get("properties") or {}
+    code = properties.get("stopId") or (location.get("id") or "").split(":$", 1)[0]
+    return str(code) if code else None
+
+
+def stop_words(value):
+    aliases = {"hbf": "hauptbahnhof", "hauptbf": "hauptbahnhof", "bf": "bahnhof"}
+    folded = normalize("NFKD", value.casefold())
+    letters = "".join(char for char in folded if not combining(char))
+    return {aliases.get(word, word) for word in re.findall(r"[^\W_]+", letters)}
+
+
+def stop_names(location):
+    names = [stop_words(location["name"])]
+    short_name = location.get("disassembledName")
+    if short_name:
+        names.append(stop_words(short_name))
+        town = (location.get("properties") or {}).get("mainLocality")
+        if town:
+            names.append(stop_words(f"{town} {short_name}"))
+    return names
+
+
+def stop_matches(result, term=None):
+    matches = []
+    for location in result.get("locations") or []:
+        code = stop_identifier(location)
+        if code:
+            matches.append((code, location))
+
+    if term:
+        words = stop_words(term)
+
+        def rank(match):
+            code, location = match
+            names = stop_names(location)
+            extra = min((max(0, len(name) - len(words)) for name in names
+                         if all(any(candidate.startswith(word) for candidate in name) for word in words)),
+                        default=float("inf"))
+            local = len(code) == 7 and code.startswith("70")
+            return (words not in names, extra == float("inf"), not local, extra,
+                    -int(location.get("matchQuality") or 0))
+
+        matches.sort(key=rank)
+
+    unique = {}
+    for code, location in matches:
+        unique.setdefault(code, location)
+    return list(unique.items())
 
 
 def resolve_stop(code, search, label):
     term = code if code is not None else search
-    matches = []
-    for location in search_stops(term).get("locations", []):
-        local_code = location.get("properties", {}).get("stopId")
-        if not local_code:
-            continue
-        if code is None or code in (local_code, location.get("id")):
-            matches.append((local_code, location["name"]))
-
+    matches = stop_matches(search_stops(term), search)
+    if code is not None:
+        matches = [(stop_code, location) for stop_code, location in matches
+                   if code in (stop_code, location.get("id"))]
     if not matches:
         raise ValueError(f"No KVV stop found for {term!r}")
-    if code is None and len(matches) > 1:
-        print(f"{len(matches)} stops matched {term!r}. Using the first. "
-              "Use the search command to list all matches.", file=sys.stderr)
 
-    local_code, name = matches[0]
-    print(f"{label}: {name} ({local_code})", file=sys.stderr)
+    local_code, location = matches[0]
+    if code is None and len(matches) > 1:
+        words = stop_words(term)
+        if words not in stop_names(location) or words in stop_names(matches[1][1]):
+            print(f"{len(matches)} stops matched {term!r}. Using the best match. "
+                  "Use the search command to list the stop codes.", file=sys.stderr)
+
+    print(f"{label}: {terminal_text(location['name'])} ({local_code})", file=sys.stderr)
     return local_code
 
 
@@ -183,12 +256,11 @@ def summarize_departure(event, zone):
             **stop_details(event.get("location") or {})}
 
 
-def summarize_response(command, result):
+def summarize_response(command, result, search_term=None):
     if command == "search":
         summary = {"stops": [
-            {"name": stop["name"], "code": stop["properties"]["stopId"]}
-            for stop in result.get("locations") or []
-            if (stop.get("properties") or {}).get("stopId")
+            {"name": stop["name"], "code": code}
+            for code, stop in stop_matches(result, search_term)
         ]}
     else:
         zone = kvv_zone()
@@ -585,7 +657,7 @@ def main():
             else:
                 output = format_timeline(result, columns, colored)
         elif mode == "json":
-            output = format_summary(summarize_response(args.command, result))
+            output = format_summary(summarize_response(args.command, result, getattr(args, "term", None)))
         else:
             output = json.dumps(result, indent=2, ensure_ascii=False)
     except ZoneInfoNotFoundError:
